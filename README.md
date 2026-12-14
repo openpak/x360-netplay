@@ -23,6 +23,8 @@ OpenPak's Xbox 360 Netplay Server.
 
 ## Run
 
+Use Node.js 22 or 24 and `npm ci`. Run `npm run build` to check both frontend and server. When updating the CLI or coverage tools, recheck the glob and minimatch overrides.
+
 ```sh
 cp .env.template .env                 # MongoDB must be reachable at MONGO_URI
 npm install && npm run build && npm start   # frontend: http://127.0.0.1:36000/

@@ -89,7 +89,14 @@
     "typescript-eslint": "^8.70.0"
   },
   "overrides": {
-    "uuid": "$uuid"
+    "uuid": "$uuid",
+    "glob": "14.0.9",
+    "test-exclude": {
+      "minimatch": "11.0.13"
+    },
+    "@nestjs/cli": {
+      "minimatch": "11.0.13"
+    }
   },
   "jest": {
     "moduleFileExtensions": [
