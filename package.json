@@ -48,7 +48,7 @@
     "console-table-printer": "^2.16.1",
     "dotenv": "^18.0.1",
     "fast-glob": "^3.3.3",
-    "fast-xml-parser": "^5.11.1",
+    "fast-xml-parser": "^5.12.1",
     "helmet": "^8.3.0",
     "ipaddr.js": "^2.5.0",
     "nestjs-real-ip": "^3.0.1",
