@@ -1,5 +1,10 @@
 import { Model } from 'mongoose';
-import { ConsoleLogger, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConsoleLogger,
+  ForbiddenException,
+  Injectable,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { existsSync } from 'fs';
 import { unlink } from 'fs/promises';
@@ -16,7 +21,39 @@ import IpAddress from 'src/domain/value-objects/IpAddress';
 import MacAddress from 'src/domain/value-objects/MacAddress';
 import Property, { XContext } from 'src/domain/value-objects/Property';
 import { MatchmakingConstant } from 'src/domain/value-objects/XLast';
+import {
+  isNatCompatible,
+  isSameLan,
+} from 'src/domain/value-objects/NatCompatibility';
 import { Table } from 'console-table-printer';
+
+const SUPPORTED_XLAST_OPS = new Set(['==', '!=', '>', '<', '<=', '>=']);
+const SUPPORTED_XLAST_TYPES = new Set([
+  'Attribute',
+  'Parameter',
+  'Constant',
+  'ContextValue',
+]);
+
+function safeBigInt(value: unknown): bigint | undefined {
+  if (typeof value === 'bigint') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || !Number.isInteger(value)) {
+      return undefined;
+    }
+    return BigInt(value);
+  }
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+    try {
+      return BigInt(value.trim());
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 @Injectable()
 export default class SessionRepository implements ISessionRepository {
@@ -31,6 +68,23 @@ export default class SessionRepository implements ISessionRepository {
   }
 
   public async save(session: Session) {
+    const existing = await this.SessionModel.findOne({
+      id: session.id.value,
+      titleId: session.titleId.toString(),
+    });
+
+    if (existing && !existing.deleted) {
+      const hostMismatch = existing.hostAddress !== session.hostAddress.value;
+      const xuidMismatch = Boolean(
+        existing.xuid && session.xuid && existing.xuid !== session.xuid.value,
+      );
+      if (hostMismatch || xuidMismatch) {
+        throw new ForbiddenException(
+          `Session ${session.id.value} already exists and belongs to another host.`,
+        );
+      }
+    }
+
     await this.SessionModel.findOneAndUpdate(
       {
         id: session.id.value,
@@ -121,6 +175,9 @@ export default class SessionRepository implements ISessionRepository {
     numUsers: number,
     query_id: number,
     filters: Array<string>,
+    searcherNatType?: number,
+    searcherPublicIp?: string,
+    searcherLocalIp?: string,
   ) {
     // Technically limit should be applied after filtering sessions.
     const sessionsDocs = await this.SessionModel.find({
@@ -153,6 +210,17 @@ export default class SessionRepository implements ISessionRepository {
       return session.flags.isMatchmaking;
     });
 
+    // Filter NAT compatibility (strict x strict and strict x moderate refused; same-LAN exception)
+    sessions = sessions.filter((session) => {
+      const sameLan = isSameLan(
+        session.hostAddress?.value,
+        searcherPublicIp,
+        session.localAddress,
+        searcherLocalIp,
+      );
+      return isNatCompatible(session.natType, searcherNatType, sameLan);
+    });
+
     // Remove sessions with not enough slots
     if (numUsers) {
       sessions = sessions.filter((session) => {
@@ -165,13 +233,23 @@ export default class SessionRepository implements ISessionRepository {
       });
     }
 
-    const properties: Property[] = filters?.map(
-      (filter) => new Property(filter),
-    );
+    let properties: Property[] | undefined;
+    if (filters !== undefined) {
+      try {
+        properties = filters.map((filter) => new Property(filter));
+      } catch {
+        throw new BadRequestException('Invalid matchmaking filter encoding.');
+      }
+    }
 
     // Apply session filtering
     sessions = sessions.filter((session) => {
       const xlast_src = session.GetXLastSource();
+
+      // Reject sessions with malformed/corrupt embedded XLast rather than bypassing filters.
+      if (session.xlast_src && xlast_src === undefined) {
+        return false;
+      }
 
       // Backwards compatibility.
       if (properties === undefined) {
@@ -309,91 +387,90 @@ export default class SessionRepository implements ISessionRepository {
       }
 
       matchmaking_query.Filters.Filter.forEach((filter_spec, i) => {
-        let left_value: bigint = undefined;
-        let right_value: bigint = undefined;
+        const validOp =
+          typeof filter_spec?.op === 'string' &&
+          SUPPORTED_XLAST_OPS.has(filter_spec.op);
+        const validLeftType =
+          typeof filter_spec?.leftType === 'string' &&
+          SUPPORTED_XLAST_TYPES.has(filter_spec.leftType);
+        const validRightType =
+          typeof filter_spec?.rightType === 'string' &&
+          SUPPORTED_XLAST_TYPES.has(filter_spec.rightType);
+        const validIds =
+          typeof filter_spec?.left === 'number' &&
+          Number.isFinite(filter_spec.left) &&
+          typeof filter_spec?.right === 'number' &&
+          Number.isFinite(filter_spec.right);
 
-        switch (filter_spec.leftType) {
-          case 'Attribute':
-            {
-              const property: Property = session_properties.find(
-                (prop) => prop.getID() === filter_spec.left,
-              );
-
-              if (property) {
-                left_value = BigInt(property.getParsedValue());
-              }
-            }
-            break;
-          case 'Parameter':
-          case 'Constant':
-          case 'ContextValue':
-            // Unsupported
-            break;
+        if (!validOp || !validLeftType || !validRightType || !validIds) {
+          evaluations[i + evaluations_offset] = false;
+          return;
         }
 
-        switch (filter_spec.rightType) {
-          case 'Attribute':
-            // Unsupported
-            break;
-          case 'ContextValue':
-          case 'Parameter':
-            {
-              const property: Property = properties.find((property) => {
-                return property.getID() === filter_spec.right;
-              });
-
-              if (property) {
-                right_value = BigInt(property.getParsedValue());
-              }
+        const resolveOperand = (
+          operandType: string,
+          operandId: number,
+        ): bigint | undefined => {
+          switch (operandType) {
+            case 'Attribute': {
+              const property: Property = session_properties.find(
+                (prop) => prop.getID() === operandId,
+              );
+              return property
+                ? safeBigInt(property.getParsedValue())
+                : undefined;
             }
-            break;
-          case 'Constant':
-            {
+            case 'ContextValue':
+            case 'Parameter': {
+              const property: Property = properties.find(
+                (prop) => prop.getID() === operandId,
+              );
+              return property
+                ? safeBigInt(property.getParsedValue())
+                : undefined;
+            }
+            case 'Constant': {
               const constant: MatchmakingConstant =
                 xlast_src.XboxLiveSubmissionProject.GameConfigProject.Matchmaking?.Constants?.Constant?.find(
-                  (constant) => constant.id === filter_spec.right,
+                  (c) => c.id === operandId,
                 );
-
-              if (constant) {
-                right_value = BigInt(constant.value);
-              }
+              return constant ? safeBigInt(constant.value) : undefined;
             }
-            break;
-        }
+            default:
+              return undefined;
+          }
+        };
+
+        const left_value = resolveOperand(
+          filter_spec.leftType,
+          filter_spec.left,
+        );
+        const right_value = resolveOperand(
+          filter_spec.rightType,
+          filter_spec.right,
+        );
 
         let evaluation: boolean = false;
 
-        if (left_value != undefined && right_value != undefined) {
+        if (left_value !== undefined && right_value !== undefined) {
           switch (filter_spec.op) {
             case '==':
-              {
-                evaluation = left_value === right_value;
-              }
+              evaluation = left_value === right_value;
               break;
             case '!=':
-              {
-                evaluation = left_value != right_value;
-              }
+              evaluation = left_value !== right_value;
               break;
             case '>':
-              {
-                evaluation = left_value > right_value;
-              }
+              evaluation = left_value > right_value;
               break;
             case '<':
-              {
-                evaluation = left_value < right_value;
-              }
+              evaluation = left_value < right_value;
               break;
             case '<=':
-              {
-                evaluation = left_value <= right_value;
-              }
+              evaluation = left_value <= right_value;
               break;
             case '>=':
-              {
-                evaluation = left_value >= right_value;
-              }
+              evaluation = left_value >= right_value;
               break;
           }
 
@@ -420,7 +497,20 @@ export default class SessionRepository implements ISessionRepository {
             { color: 'red' },
           );
 
-          evaluation = true;
+          // Fail closed unless this is a well-formed Attribute vs omitted optional Parameter/ContextValue.
+          const paramMeta =
+            matchmaking_query.Parameters?.Parameter?.find(
+              (p) => p.id === filter_spec.right,
+            );
+          const isOptionalOmittedParam =
+            filter_spec.leftType === 'Attribute' &&
+            left_value !== undefined &&
+            (filter_spec.rightType === 'Parameter' ||
+              filter_spec.rightType === 'ContextValue') &&
+            right_value === undefined &&
+            !paramMeta?.exactMatch;
+
+          evaluation = isOptionalOmittedParam;
         }
 
         evaluations[i + evaluations_offset] = evaluation;

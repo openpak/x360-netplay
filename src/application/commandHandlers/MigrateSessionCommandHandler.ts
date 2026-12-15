@@ -37,6 +37,8 @@ export class MigrateSessionCommandHandler implements ICommandHandler<MigrateSess
       hostAddress: command.hostAddress,
       macAddress: command.macAddress,
       port: command.port,
+      natType: command.natType,
+      localAddress: command.localAddress,
     });
 
     session.delete();

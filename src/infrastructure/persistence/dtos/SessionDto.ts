@@ -10,4 +10,5 @@ export interface SessionDto {
   openPrivateSlotsCount: number;
   filledPublicSlotsCount: number;
   filledPrivateSlotsCount: number;
+  natType?: number;
 }

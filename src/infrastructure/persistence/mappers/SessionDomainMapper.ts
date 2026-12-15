@@ -53,6 +53,8 @@ export default class SessionDomainMapper {
         ? new SessionId(session.migration)
         : undefined,
       xlast_src: session?.xlast_src,
+      natType: session?.natType,
+      localAddress: session?.localAddress,
     });
   }
 }

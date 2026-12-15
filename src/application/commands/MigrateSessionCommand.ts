@@ -12,5 +12,7 @@ export class MigrateSessionCommand {
     public readonly hostAddress: IpAddress,
     public readonly macAddress: MacAddress,
     public readonly port: number,
+    public readonly natType?: number,
+    public readonly localAddress?: string,
   ) {}
 }

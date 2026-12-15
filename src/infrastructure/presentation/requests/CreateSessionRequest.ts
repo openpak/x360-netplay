@@ -11,4 +11,8 @@ export interface CreateSessionRequest {
   macAddress: string;
   port: number;
   xlast_src?: string;
+  natType?: number;
+  nat_type?: number;
+  localAddress?: string;
+  local_address?: string;
 }

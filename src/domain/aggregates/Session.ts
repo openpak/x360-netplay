@@ -1,10 +1,14 @@
-import { ConsoleLogger } from '@nestjs/common';
+import { ConflictException, ConsoleLogger } from '@nestjs/common';
 import IpAddress from '../value-objects/IpAddress';
 import MacAddress from '../value-objects/MacAddress';
 import SessionFlags from '../value-objects/SessionFlags';
 import SessionId from '../value-objects/SessionId';
 import TitleId from '../value-objects/TitleId';
 import Xuid from '../value-objects/Xuid';
+import {
+  normalizeNatType,
+  XOnlineNatType,
+} from '../value-objects/NatCompatibility';
 import Property, {
   X_USER_DATA_TYPE,
   XProperty,
@@ -33,6 +37,8 @@ interface SessionProps {
   properties: Array<Property>;
   migration?: SessionId;
   xlast_src?: string;
+  natType?: XOnlineNatType;
+  localAddress?: string;
 }
 
 interface CreateProps {
@@ -49,6 +55,8 @@ interface CreateProps {
   privateSlotsCount: number;
   port: number;
   xlast_src: string;
+  natType?: XOnlineNatType;
+  localAddress?: string;
 }
 
 interface ModifyProps {
@@ -63,6 +71,8 @@ interface CreateMigrationProps {
   hostAddress: IpAddress;
   macAddress: MacAddress;
   port: number;
+  natType?: XOnlineNatType;
+  localAddress?: string;
 }
 
 interface ContextProps {
@@ -111,6 +121,7 @@ export default class Session {
   public static create(props: CreateProps) {
     return new Session({
       ...props,
+      natType: normalizeNatType(props.natType),
       players: new Map<string, boolean>(),
       deleted: false,
       context: new Map<string, number>(),
@@ -146,6 +157,11 @@ export default class Session {
       hostAddress: props.hostAddress,
       macAddress: props.macAddress,
       port: props.port,
+      natType:
+        props.natType !== undefined
+          ? normalizeNatType(props.natType)
+          : normalizeNatType(props.session.natType),
+      localAddress: props.localAddress ?? props.session.localAddress,
       deleted: false,
     });
 
@@ -211,10 +227,39 @@ export default class Session {
   }
 
   public join(props: JoinProps) {
-    props.members.forEach((IsPrivate: boolean, xuid: Xuid) => {
-      this.players.set(xuid.value, IsPrivate);
+    // Deduplicate by XUID string and skip players already in the session.
+    const toAdd = new Map<string, boolean>();
+    props.members.forEach((isPrivate: boolean, xuid: Xuid) => {
+      const key = xuid.value;
+      if (this.players.has(key) || toAdd.has(key)) {
+        return;
+      }
+      toAdd.set(key, Boolean(isPrivate));
+    });
 
-      if (IsPrivate) {
+    let neededPublic = 0;
+    let neededPrivate = 0;
+    toAdd.forEach((isPrivate) => {
+      if (isPrivate) {
+        neededPrivate++;
+      } else {
+        neededPublic++;
+      }
+    });
+
+    if (
+      neededPublic > this._availablePublicSlots ||
+      neededPrivate > this._availablePrivateSlots
+    ) {
+      throw new ConflictException(
+        `Session ${this.id.value} does not have enough available slots (need public=${neededPublic}, private=${neededPrivate}; available public=${this._availablePublicSlots}, private=${this._availablePrivateSlots}).`,
+      );
+    }
+
+    toAdd.forEach((isPrivate: boolean, xuidKey: string) => {
+      this.players.set(xuidKey, isPrivate);
+
+      if (isPrivate) {
         this._availablePrivateSlots = Math.max(
           0,
           this._availablePrivateSlots - 1,
@@ -227,7 +272,7 @@ export default class Session {
       }
 
       this._logger.verbose(
-        `Player Joining:: XUID: ${xuid.value} IsPrivate: ${IsPrivate ? 'true' : 'false'}`,
+        `Player Joining:: XUID: ${xuidKey} IsPrivate: ${isPrivate ? 'true' : 'false'}`,
       );
 
       this._logger.verbose(
@@ -242,11 +287,15 @@ export default class Session {
 
   public leave(props: LeaveProps) {
     for (const xuid of Array.from(props.xuids)) {
-      const IsPrivate: boolean = this.players[xuid.value];
+      if (!this.players.has(xuid.value)) {
+        continue;
+      }
+
+      const isPrivate: boolean = Boolean(this.players.get(xuid.value));
 
       this.players.delete(xuid.value);
 
-      if (IsPrivate) {
+      if (isPrivate) {
         this._availablePrivateSlots = Math.min(
           this.privateSlotsCount,
           this._availablePrivateSlots + 1,
@@ -259,7 +308,7 @@ export default class Session {
       }
 
       this._logger.verbose(
-        `Player Leaving:: XUID: ${xuid.value} IsPrivate: ${IsPrivate ? 'true' : 'false'}`,
+        `Player Leaving:: XUID: ${xuid.value} IsPrivate: ${isPrivate ? 'true' : 'false'}`,
       );
 
       this._logger.verbose(
@@ -380,20 +429,35 @@ export default class Session {
     return this.props.xlast_src;
   }
 
+  get natType(): XOnlineNatType {
+    return normalizeNatType(this.props.natType);
+  }
+
+  get localAddress(): string | undefined {
+    return this.props.localAddress;
+  }
+
   GetXLastSource(): XboxLiveSubmissionProjectXML {
     if (!this.props.xlast_src) {
       return undefined;
     }
 
-    const compressed_xlast_src: Buffer<ArrayBuffer> = Buffer.from(
-      this.props.xlast_src,
-      'base64',
-    );
+    let decompressed_xlast_src: string;
+    try {
+      const compressed_xlast_src: Buffer<ArrayBuffer> = Buffer.from(
+        this.props.xlast_src,
+        'base64',
+      );
 
-    // Clients only send the Matchmaking section of the XLast, wrapped in
-    // XboxLiveSubmissionProject/GameConfigProject.
-    const decompressed_xlast_src =
-      gunzipSync(compressed_xlast_src).toString('utf16le');
+      // Clients only send the Matchmaking section of the XLast, wrapped in
+      // XboxLiveSubmissionProject/GameConfigProject.
+      decompressed_xlast_src = gunzipSync(compressed_xlast_src, {
+        maxOutputLength: 2 * 1024 * 1024,
+      }).toString('utf16le');
+    } catch {
+      this._logger.error(`Invalid compressed XLast Source!`);
+      return undefined;
+    }
 
     const parser = new XMLParser({
       ignoreAttributes: false,

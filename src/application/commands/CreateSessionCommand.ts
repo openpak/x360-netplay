@@ -20,5 +20,7 @@ export class CreateSessionCommand {
     public readonly macAddress: MacAddress,
     public readonly port: number,
     public readonly xlast_src: string,
+    public readonly natType?: number,
+    public readonly localAddress?: string,
   ) {}
 }

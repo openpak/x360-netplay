@@ -28,6 +28,8 @@ export class CreateSessionCommandHandler implements ICommandHandler<CreateSessio
       macAddress: command.macAddress,
       port: command.port,
       xlast_src: command.xlast_src,
+      natType: command.natType,
+      localAddress: command.localAddress,
     });
 
     await this.repository.save(session);

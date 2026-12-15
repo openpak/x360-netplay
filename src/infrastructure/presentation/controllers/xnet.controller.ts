@@ -1,11 +1,10 @@
-import { ConsoleLogger, Controller, Get } from '@nestjs/common';
+import { ConsoleLogger, Controller, Get, Ip } from '@nestjs/common';
 import { CommandBus, QueryBus } from '@nestjs/cqrs';
-import { ApiParam, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { Delete, Param, Query } from '@nestjs/common';
+import { ApiParam, ApiTags } from '@nestjs/swagger';
+import { Delete, Param } from '@nestjs/common';
 import IpAddress from 'src/domain/value-objects/IpAddress';
 import MacAddress from 'src/domain/value-objects/MacAddress';
 import { DeleteSessionsCommand } from 'src/application/commands/DeleteSessionCommand';
-import { RealIP } from 'nestjs-real-ip';
 import { ProcessClientAddressCommand } from 'src/application/commands/ProcessClientAddressCommand';
 import { FindPlayerQuery } from 'src/application/queries/FindPlayerQuery';
 import Player from 'src/domain/aggregates/Player';
@@ -26,7 +25,7 @@ export class XNetController {
   }
 
   @Get('/whoami')
-  async getClientAddress(@RealIP() ip: string) {
+  async getClientAddress(@Ip() ip: string) {
     const ipv4 = await this.commandBus.execute(
       new ProcessClientAddressCommand(ip),
     );
@@ -35,16 +34,14 @@ export class XNetController {
   }
 
   @Delete(['/DeleteSessions/:macAddress', '/DeleteSessions'])
-  @ApiQuery({ name: 'hostAddress', description: 'IP Address', required: false })
   @ApiParam({ name: 'macAddress', description: 'Mac Address', required: false })
   async deleteAllSessions(
-    @RealIP() ip: string,
-    @Query('hostAddress') hostAddress?: string,
+    @Ip() ip: string,
     @Param('macAddress') macAddress?: string,
   ) {
-    let ipv4 = hostAddress ? hostAddress : ip;
-
-    ipv4 = await this.commandBus.execute(new ProcessClientAddressCommand(ipv4));
+    const ipv4 = await this.commandBus.execute(
+      new ProcessClientAddressCommand(ip),
+    );
 
     let mac: MacAddress = null;
 

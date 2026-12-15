@@ -10,6 +10,7 @@ import helmet from 'helmet';
 import { Request, Response, NextFunction } from 'express';
 import { ConsoleLogger } from '@nestjs/common';
 import fs from 'fs';
+import { resolveTrustProxy } from 'src/infrastructure/presentation/trust-proxy';
 
 async function bootstrap() {
   const logger = new ConsoleLogger('Main');
@@ -75,9 +76,12 @@ async function bootstrap() {
   // Support Heroku
   const PORT = process.env.PORT || new PresentationSettings().get().port;
 
-  if (Heroku_Nginx_enabled || Nginx_enabled) {
-    // Trust the first proxy (express)
-    app.set('trust proxy', true);
+  const trustProxy = resolveTrustProxy(
+    process.env.TRUST_PROXY,
+    Heroku_Nginx_enabled || Nginx_enabled,
+  );
+  if (trustProxy !== false) {
+    app.set('trust proxy', trustProxy);
   }
 
   // Heroku + Nginx

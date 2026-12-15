@@ -9,6 +9,7 @@ import {
   HttpStatus,
   ConsoleLogger,
   BadRequestException,
+  Ip,
 } from '@nestjs/common';
 import { CommandBus, QueryBus } from '@nestjs/cqrs';
 import { ApiParam, ApiTags } from '@nestjs/swagger';
@@ -49,8 +50,14 @@ import { join } from 'path';
 import { existsSync, createReadStream } from 'fs';
 import { MigrateSessionCommand } from 'src/application/commands/MigrateSessionCommand';
 import { MigrateSessionRequest } from '../requests/MigrateSessionRequest';
-import { RealIP } from 'nestjs-real-ip';
 import { ProcessClientAddressCommand } from 'src/application/commands/ProcessClientAddressCommand';
+import {
+  extractLocalAddress,
+  extractNatType,
+  isNatCompatible,
+  isSameLan,
+} from 'src/domain/value-objects/NatCompatibility';
+import { isTrustedInternalRequest } from '../trust-proxy';
 import Session from 'src/domain/aggregates/Session';
 import { UpdatePlayerCommand } from 'src/application/commands/UpdatePlayerCommand';
 import { GetTitleSessionsQuery } from 'src/application/queries/GetTitleSessionsQuery';
@@ -86,11 +93,27 @@ export class SessionController {
   async createSession(
     @Param('titleId') titleId: string,
     @Body() request: CreateSessionRequest,
+    @Ip() ip?: string,
+    @Req() req?: Request,
   ) {
     const flags = new SessionFlags(request.flags);
 
     if (flags.isHost) {
       this.logger.verbose('Host creating session: ' + request.sessionId);
+
+      const trusted = isTrustedInternalRequest(req);
+      const reqHostIpv4: string = await this.commandBus.execute(
+        new ProcessClientAddressCommand(request.hostAddress),
+      );
+      const callerIpv4: string = ip
+        ? await this.commandBus.execute(new ProcessClientAddressCommand(ip))
+        : undefined;
+
+      if (!trusted && (!callerIpv4 || callerIpv4 !== reqHostIpv4)) {
+        throw new ForbiddenException(
+          'Caller address does not match session hostAddress.',
+        );
+      }
 
       let player: Player;
 
@@ -101,7 +124,7 @@ export class SessionController {
       } else {
         // Fallback for backwards compatibility older netplay builds don't provide xuid.
         player = await this.queryBus.execute(
-          new FindPlayerQuery(new IpAddress(request.hostAddress)),
+          new FindPlayerQuery(new IpAddress(reqHostIpv4)),
         );
       }
 
@@ -113,6 +136,41 @@ export class SessionController {
         throw new ForbiddenException(error_msg);
       }
 
+      if (!trusted && player.hostAddress.value !== callerIpv4) {
+        throw new ForbiddenException(
+          'Caller address does not match registered player hostAddress.',
+        );
+      }
+
+      const existing: Session = await this.queryBus.execute(
+        new GetSessionQuery(
+          new TitleId(titleId),
+          new SessionId(request.sessionId),
+        ),
+      );
+
+      if (existing && !existing.deleted) {
+        const sameHost = existing.hostAddress.value === reqHostIpv4;
+        const sameXuid =
+          !existing.xuid ||
+          !request.xuid ||
+          existing.xuid.value === request.xuid;
+        if (!sameHost || !sameXuid) {
+          throw new ForbiddenException(
+            `Session ${request.sessionId} already exists and belongs to another host.`,
+          );
+        }
+      }
+
+      const natType = extractNatType(
+        request.natType ?? request.nat_type,
+        req?.headers as Record<string, string | string[] | undefined>,
+      );
+      const localAddress = extractLocalAddress(
+        request.localAddress ?? request.local_address,
+        req?.headers as Record<string, string | string[] | undefined>,
+      );
+
       const session: Session = await this.commandBus.execute(
         new CreateSessionCommand(
           new TitleId(titleId),
@@ -121,13 +179,15 @@ export class SessionController {
           request.mediaId,
           request.version,
           new SessionId(request.sessionId),
-          new IpAddress(request.hostAddress),
+          new IpAddress(reqHostIpv4),
           new SessionFlags(request.flags),
           request.publicSlotsCount,
           request.privateSlotsCount,
           new MacAddress(request.macAddress),
           request.port,
           request.xlast_src,
+          natType,
+          localAddress,
         ),
       );
 
@@ -202,6 +262,8 @@ export class SessionController {
     @Param('titleId') titleId: string,
     @Param('sessionId') sessionId: string,
     @Body() request: MigrateSessionRequest,
+    @Ip() ip?: string,
+    @Req() req?: Request,
   ) {
     const session: Session = await this.queryBus.execute(
       new GetSessionQuery(new TitleId(titleId), new SessionId(sessionId)),
@@ -211,14 +273,76 @@ export class SessionController {
       throw new NotFoundException(`Session ${sessionId} was not found.`);
     }
 
+    const trusted = isTrustedInternalRequest(req);
+    const reqHostIpv4: string = await this.commandBus.execute(
+      new ProcessClientAddressCommand(request.hostAddress),
+    );
+    const callerIpv4: string = ip
+      ? await this.commandBus.execute(new ProcessClientAddressCommand(ip))
+      : undefined;
+
+    if (!trusted) {
+      if (!callerIpv4) {
+        throw new ForbiddenException('Missing caller address for migration.');
+      }
+
+      const isCurrentHost = session.hostAddress.value === callerIpv4;
+      let isAuthorizedMember = false;
+
+      if (!isCurrentHost) {
+        if (reqHostIpv4 !== callerIpv4) {
+          throw new ForbiddenException(
+            'Migrating member must match caller address.',
+          );
+        }
+
+        if (request.xuid) {
+          const memberPlayer: Player = await this.queryBus.execute(
+            new GetPlayerQuery(new Xuid(request.xuid)),
+          );
+          if (
+            memberPlayer &&
+            memberPlayer.hostAddress.value === callerIpv4 &&
+            session.players.has(memberPlayer.xuid.value)
+          ) {
+            isAuthorizedMember = true;
+          }
+        } else {
+          const callerPlayer: Player = await this.queryBus.execute(
+            new FindPlayerQuery(new IpAddress(callerIpv4)),
+          );
+          if (callerPlayer && session.players.has(callerPlayer.xuid.value)) {
+            isAuthorizedMember = true;
+          }
+        }
+      }
+
+      if (!isCurrentHost && !isAuthorizedMember) {
+        throw new ForbiddenException(
+          'Only the session host or an active session member can migrate this session.',
+        );
+      }
+    }
+
+    const natType = extractNatType(
+      request.natType ?? request.nat_type,
+      req?.headers as Record<string, string | string[] | undefined>,
+    );
+    const localAddress = extractLocalAddress(
+      request.localAddress ?? request.local_address,
+      req?.headers as Record<string, string | string[] | undefined>,
+    );
+
     const newSession: Session = await this.commandBus.execute(
       new MigrateSessionCommand(
         new TitleId(titleId),
         new SessionId(sessionId),
         request.xuid ? new Xuid(request.xuid) : undefined,
-        new IpAddress(request.hostAddress),
+        new IpAddress(reqHostIpv4),
         new MacAddress(request.macAddress),
         request.port,
+        natType,
+        localAddress,
       ),
     );
 
@@ -249,7 +373,8 @@ export class SessionController {
   async deleteSession(
     @Param('titleId') titleId: string,
     @Param('sessionId') sessionId: string,
-    @RealIP() ip: string,
+    @Ip() ip: string,
+    @Req() req?: Request,
   ) {
     const session = await this.queryBus.execute(
       new GetSessionQuery(new TitleId(titleId), new SessionId(sessionId)),
@@ -264,12 +389,14 @@ export class SessionController {
       return;
     }
 
-    if (session.hostAddress.value !== ipv4) {
+    if (!isTrustedInternalRequest(req) && session.hostAddress.value !== ipv4) {
       this.logger.debug(
         `Client ${ipv4} attempted to delete session created by ${session.hostAddress.value}`,
       );
       this.logger.debug(`Session ${sessionId} will not be deleted.`);
-      return;
+      throw new ForbiddenException(
+        'Only the session host can delete this session.',
+      );
     }
 
     const deleted_session: Session = await this.commandBus.execute(
@@ -390,7 +517,30 @@ export class SessionController {
     @Param('titleId') titleId: string,
     @Param('sessionId') sessionId: string,
     @Body() request: ModifySessionRequest,
+    @Ip() ip?: string,
+    @Req() req?: Request,
   ) {
+    const existing: Session = await this.queryBus.execute(
+      new GetSessionQuery(new TitleId(titleId), new SessionId(sessionId)),
+    );
+
+    if (!existing) {
+      throw new NotFoundException(
+        `Failed to modify session ${sessionId} was not found.`,
+      );
+    }
+
+    if (!isTrustedInternalRequest(req)) {
+      const callerIpv4: string = ip
+        ? await this.commandBus.execute(new ProcessClientAddressCommand(ip))
+        : undefined;
+      if (!callerIpv4 || existing.hostAddress.value !== callerIpv4) {
+        throw new ForbiddenException(
+          'Only the session host can modify this session.',
+        );
+      }
+    }
+
     const flags: SessionFlags = new SessionFlags(request.flags);
 
     const session: Session = await this.commandBus.execute(
@@ -442,7 +592,44 @@ export class SessionController {
     @Param('titleId') titleId: string,
     @Param('sessionId') sessionId: string,
     @Body() request: JoinSessionRequest,
+    @Ip() ip?: string,
+    @Req() req?: Request,
   ) {
+    const existing: Session = await this.queryBus.execute(
+      new GetSessionQuery(new TitleId(titleId), new SessionId(sessionId)),
+    );
+
+    if (!existing) {
+      const error_msg = `Failed to join session ${sessionId} was not found.`;
+      this.logger.debug(error_msg);
+
+      throw new NotFoundException(error_msg);
+    }
+
+    const callerIpv4: string = ip
+      ? await this.commandBus.execute(new ProcessClientAddressCommand(ip))
+      : undefined;
+    const joinerNat = extractNatType(
+      request.natType ?? request.nat_type,
+      req?.headers as Record<string, string | string[] | undefined>,
+    );
+    const joinerLocalIp = extractLocalAddress(
+      request.localAddress ?? request.local_address,
+      req?.headers as Record<string, string | string[] | undefined>,
+    );
+    const sameLan = isSameLan(
+      existing.hostAddress.value,
+      callerIpv4,
+      existing.localAddress,
+      joinerLocalIp,
+    );
+
+    if (!isNatCompatible(existing.natType, joinerNat, sameLan)) {
+      throw new ForbiddenException(
+        `Incompatible NAT type for session ${sessionId}.`,
+      );
+    }
+
     const members = new Map<Xuid, boolean>();
 
     request.xuids.forEach((xuid, index) => {
@@ -516,7 +703,50 @@ export class SessionController {
     @Param('titleId') titleId: string,
     @Param('sessionId') sessionId: string,
     @Body() request: LeaveSessionRequest,
+    @Ip() ip?: string,
+    @Req() req?: Request,
   ) {
+    const existing: Session = await this.queryBus.execute(
+      new GetSessionQuery(new TitleId(titleId), new SessionId(sessionId)),
+    );
+
+    if (!existing) {
+      const error_msg = `Failed to leave session ${sessionId} was not found.`;
+      this.logger.debug(error_msg);
+
+      throw new NotFoundException(error_msg);
+    }
+
+    if (!isTrustedInternalRequest(req)) {
+      const callerIpv4: string = ip
+        ? await this.commandBus.execute(new ProcessClientAddressCommand(ip))
+        : undefined;
+
+      if (!callerIpv4) {
+        throw new ForbiddenException('Missing caller address for leave.');
+      }
+
+      const isHost = existing.hostAddress.value === callerIpv4;
+      if (!isHost) {
+        if (!request.xuids || request.xuids.length === 0) {
+          throw new ForbiddenException(
+            'Only the session host or the leaving player can leave this session.',
+          );
+        }
+
+        for (const xuidStr of request.xuids) {
+          const targetPlayer: Player = await this.queryBus.execute(
+            new GetPlayerQuery(new Xuid(xuidStr)),
+          );
+          if (!targetPlayer || targetPlayer.hostAddress.value !== callerIpv4) {
+            throw new ForbiddenException(
+              'Non-host callers may only remove their own XUIDs from a session.',
+            );
+          }
+        }
+      }
+    }
+
     const session: Session = await this.commandBus.execute(
       new LeaveSessionCommand(
         new TitleId(titleId),
@@ -562,7 +792,21 @@ export class SessionController {
   async sessionSearch(
     @Param('titleId') titleId: string,
     @Body() request: SessionSearchRequest,
+    @Ip() ip?: string,
+    @Req() req?: Request,
   ) {
+    const callerIpv4: string = ip
+      ? await this.commandBus.execute(new ProcessClientAddressCommand(ip))
+      : undefined;
+    const searcherNat = extractNatType(
+      request.natType ?? request.nat_type,
+      req?.headers as Record<string, string | string[] | undefined>,
+    );
+    const searcherLocalIp = extractLocalAddress(
+      request.localAddress ?? request.local_address,
+      req?.headers as Record<string, string | string[] | undefined>,
+    );
+
     const sessions: Array<Session> = await this.queryBus.execute(
       new SessionSearchQuery(
         new TitleId(titleId),
@@ -571,6 +815,9 @@ export class SessionController {
         request.resultsCount,
         request.numUsers,
         request.filters,
+        searcherNat,
+        callerIpv4,
+        searcherLocalIp,
       ),
     );
 

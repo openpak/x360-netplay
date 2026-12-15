@@ -23,6 +23,9 @@ export class SessionSearchQueryHandler implements IQueryHandler<SessionSearchQue
       query.numUsers,
       query.searchIndex,
       query.filters,
+      query.searcherNatType,
+      query.searcherPublicIp,
+      query.searcherLocalIp,
     );
   }
 }

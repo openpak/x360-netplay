@@ -5,4 +5,8 @@ export interface SessionSearchRequest {
   searcher_xuid: string;
   filters: Array<string>;
   xlast_src: string;
+  natType?: number;
+  nat_type?: number;
+  localAddress?: string;
+  local_address?: string;
 }

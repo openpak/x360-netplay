@@ -29,6 +29,8 @@ export default class SessionPersistenceMapper {
       properties: properties,
       migration: session.migration ? session.migration.value : undefined,
       xlast_src: session.xlast_src ? session.xlast_src : undefined,
+      natType: session.natType,
+      localAddress: session.localAddress,
       updatedAt,
     };
   }

@@ -13,6 +13,9 @@ export default interface ISessionRepository {
     numUsers: number,
     query_id: number,
     filters: Array<string>,
+    searcherNatType?: number,
+    searcherPublicIp?: string,
+    searcherLocalIp?: string,
   ) => Promise<Session[]>;
   findAllAdvertisedSessions: () => Promise<Session[]>;
   findSession: (

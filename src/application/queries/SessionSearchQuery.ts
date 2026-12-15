@@ -9,5 +9,8 @@ export class SessionSearchQuery {
     public readonly resultsCount: number,
     public readonly numUsers: number,
     public readonly filters: Array<string>,
+    public readonly searcherNatType?: number,
+    public readonly searcherPublicIp?: string,
+    public readonly searcherLocalIp?: string,
   ) {}
 }

@@ -18,6 +18,7 @@ export default class SessionPresentationMapper {
       filledPublicSlotsCount: session.filledPublicSlots,
       filledPrivateSlotsCount: session.filledPrivateSlots,
       port: session.port,
+      ...(session.natType ? { natType: session.natType } : {}),
     };
   }
 }
